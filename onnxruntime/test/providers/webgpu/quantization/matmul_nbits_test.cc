@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "gtest/gtest.h"
 
 #include "core/common/inlined_containers.h"
 #include "core/common/span_utils.h"
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -22,6 +24,7 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
+template <typename T = MLFloat16>
 void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
                             bool has_zero_points, bool has_bias, int64_t batch_count = 1, int64_t block_size = 32) {
   SCOPED_TRACE(testing::Message() << "bits=" << bits << ", M=" << M << ", N=" << N << ", K=" << K
@@ -31,7 +34,7 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
   auto provider = DefaultWebGpuExecutionProvider();
   ASSERT_NE(provider, nullptr);
   const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+  if (std::is_same_v<T, MLFloat16> && !context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
     GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
   }
 
@@ -42,23 +45,31 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
   const int32_t default_zero_point = 1 << (bits - 1);
 
   RandomValueGenerator random{1234};
-  const auto a = FloatsToMLFloat16s(random.Gaussian<float>(AsSpan({batch_count * M, K}), 0.0f, 0.25f));
+  const auto a = GetTypedArray<T>(random.Gaussian<float>(AsSpan({batch_count * M, K}), 0.0f, 0.25f));
   const auto weights = random.Uniform<int32_t>(AsSpan({N, K}), 0, (1 << bits) - 1);
-  const auto bias = FloatsToMLFloat16s(random.Uniform<float>(AsSpan({N}), -0.5f, 0.5f));
+  const auto bias = GetTypedArray<T>(random.Uniform<float>(AsSpan({N}), -0.5f, 0.5f));
   InlinedVector<uint8_t> packed_weights(N * blocks * blob_size, 0);
   InlinedVector<uint8_t> packed_zero_points(N * zero_point_bytes, 0);
-  InlinedVector<MLFloat16> scales(N * blocks);
+  InlinedVector<T> scales(N * blocks);
   InlinedVector<float> dequantized_weights(N * K);
+  const auto to_float = [](T value) {
+    if constexpr (std::is_same_v<T, MLFloat16>) {
+      return value.ToFloat();
+    } else {
+      return value;
+    }
+  };
+  const float scale_divisor = bits == 2 ? 8.0f : (bits == 4 ? 128.0f : 2048.0f);
 
   // Construct the quantized inputs locally; the reference uses the unpacked values
   // so packing/layout errors are not shared between the kernel and the reference.
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t block = 0; block < blocks; ++block) {
       const int64_t scale_index = n * blocks + block;
-      scales[scale_index] = MLFloat16(static_cast<float>(1 + scale_index % 4) /
-                                      (bits == 4 ? 128.0f : 2048.0f));
+      scales[scale_index] = T(static_cast<float>(1 + scale_index % 4) / scale_divisor);
       const int32_t zero_point = has_zero_points
-                                     ? default_zero_point + static_cast<int32_t>(scale_index % 5) - 2
+                                     ? (bits == 2 ? static_cast<int32_t>(scale_index % 4)
+                                                  : default_zero_point + static_cast<int32_t>(scale_index % 5) - 2)
                                      : default_zero_point;
       packed_zero_points[n * zero_point_bytes + block / values_per_byte] |=
           static_cast<uint8_t>(zero_point << ((block % values_per_byte) * bits));
@@ -67,7 +78,7 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
         const int64_t packed_index = (n * blocks + block) * blob_size + (k % block_size) / values_per_byte;
         packed_weights[packed_index] |=
             static_cast<uint8_t>(weights[index] << ((k % values_per_byte) * bits));
-        dequantized_weights[index] = static_cast<float>(weights[index] - zero_point) * scales[scale_index].ToFloat();
+        dequantized_weights[index] = static_cast<float>(weights[index] - zero_point) * to_float(scales[scale_index]);
       }
     }
     // Nonzero padding must not contribute to the logical K-element dot product.
@@ -77,14 +88,14 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
     }
   }
 
-  InlinedVector<MLFloat16> expected(batch_count * M * N);
+  InlinedVector<T> expected(batch_count * M * N);
   for (int64_t m = 0; m < batch_count * M; ++m) {
     for (int64_t n = 0; n < N; ++n) {
       float sum = 0.0f;
       for (int64_t k = 0; k < K; ++k) {
-        sum += a[m * K + k].ToFloat() * dequantized_weights[n * K + k];
+        sum += to_float(a[m * K + k]) * dequantized_weights[n * K + k];
       }
-      expected[m * N + n] = MLFloat16(sum + (has_bias ? bias[n].ToFloat() : 0.0f));
+      expected[m * N + n] = T(sum + (has_bias ? to_float(bias[n]) : 0.0f));
     }
   }
 
@@ -98,9 +109,9 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
                                                      : TensorShapeVector{batch_count, M, K};
   const TensorShapeVector y_shape = batch_count == 1 ? TensorShapeVector{M, N}
                                                      : TensorShapeVector{batch_count, M, N};
-  test.AddInput<MLFloat16>("A", a_shape, a);
+  test.AddInput<T>("A", a_shape, a);
   test.AddInput<uint8_t>("B", {N, blocks, blob_size}, packed_weights.data(), packed_weights.size(), true);
-  test.AddInput<MLFloat16>("scales", {N, blocks}, scales.data(), scales.size(), true);
+  test.AddInput<T>("scales", {N, blocks}, scales.data(), scales.size(), true);
   if (has_zero_points) {
     test.AddInput<uint8_t>("zero_points", {N, zero_point_bytes}, packed_zero_points.data(), packed_zero_points.size(), true);
   } else {
@@ -108,10 +119,10 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
   }
   test.AddOptionalInputEdge<int32_t>();  // g_idx
   if (has_bias) {
-    test.AddInput<MLFloat16>("bias", {N}, bias, true);
+    test.AddInput<T>("bias", {N}, bias, true);
   }
-  test.AddOutput<MLFloat16>("Y", y_shape, expected.data(), expected.size());
-  test.SetOutputAbsErr("Y", 0.1f);
+  test.AddOutput<T>("Y", y_shape, expected.data(), expected.size());
+  test.SetOutputAbsErr("Y", std::is_same_v<T, float> ? 0.0001f : (bits == 2 ? 0.01f : 0.1f));
   test.SetOutputRelErr("Y", 0.02f);
 
   SessionOptions options;
@@ -119,36 +130,82 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
   test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
 }
 
+template <typename T = MLFloat16>
 void RunMatMulNBitsTileTests(int64_t bits) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(provider, nullptr);
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix)) {
+    GTEST_SKIP() << "WebGPU adapter does not support subgroup matrices";
+  }
+  const auto& adapter = context.AdapterInfo();
+  const auto& configs = context.SubgroupMatrixConfigs();
+  constexpr auto component_type = std::is_same_v<T, MLFloat16>
+                                      ? wgpu::SubgroupMatrixComponentType::F16
+                                      : wgpu::SubgroupMatrixComponentType::F32;
+  // Match the shapes and subgroup sizes implemented by the MatMulNBits dispatcher.
+  const bool supports_wave64 = std::is_same_v<T, MLFloat16> &&
+                               adapter.vendor == std::string_view{"amd"} &&
+                               adapter.backendType == wgpu::BackendType::D3D12;
+  const bool supported = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+                             {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+                             context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+                             {{component_type, component_type, 8, 8, 8, 32, false}})
+                             .has_value() ||
+                         (std::is_same_v<T, MLFloat16> &&
+                          webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+                              {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+                              context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+                              {{component_type, component_type, 16, 16, 16, 32, true},
+                               {component_type, component_type, 8, 16, 16, 32, true},
+                               {component_type, component_type, 16, 16, 16, supports_wave64 ? 64u : 32u, true}})
+                              .has_value());
+  if (!supported) {
+    GTEST_SKIP() << "WebGPU adapter does not support a compatible MatMulNBits subgroup matrix configuration";
+  }
+
   for (bool has_zero_points : {false, true}) {
     for (bool has_bias : {false, true}) {
       // AMD D3D12 wave64: small-M/BK=64, four-wave/BK=128 with an M tail,
-      // and two-wave/BK=64. Other adapters validate their selected WebGPU path.
+      // and two-wave/BK=64. Other adapters validate their selected subgroup matrix configuration.
       // N=128 checks valid output from both column subgroups of the wide tile.
-      RunMatMulNBitsTileTest(bits, 32, 128, 64, has_zero_points, has_bias);
-      RunMatMulNBitsTileTest(bits, 400, 64, 128, has_zero_points, has_bias);
-      RunMatMulNBitsTileTest(bits, 640, 64, 128, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 32, 128, 64, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 400, 64, 128, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 640, 64, 128, has_zero_points, has_bias);
 
       // N=64 needs only one column wave; N=192 retains the wide tile's partial N edge.
-      RunMatMulNBitsTileTest(bits, 32, 64, 64, has_zero_points, has_bias);
-      RunMatMulNBitsTileTest(bits, 32, 192, 64, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 32, 64, 64, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 32, 192, 64, has_zero_points, has_bias);
 
       // Initial BK=128 does not divide K: reduce it to 64 for K=192 and
       // to 32 for K=96 so no iteration reads beyond the prepacked K dimension.
-      RunMatMulNBitsTileTest(bits, 400, 64, 192, has_zero_points, has_bias);
-      RunMatMulNBitsTileTest(bits, 400, 64, 96, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 400, 64, 192, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 400, 64, 96, has_zero_points, has_bias);
 
       // Two-wave BK=128 and wide BK=32, both with partial 16-row prepack blocks.
-      RunMatMulNBitsTileTest(bits, 257, 64, 128, has_zero_points, has_bias);
-      RunMatMulNBitsTileTest(bits, 33, 128, 32, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 257, 64, 128, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 33, 128, 32, has_zero_points, has_bias);
 
       // The single-wave tile must also handle reduced BK with a partial prepack block.
-      RunMatMulNBitsTileTest(bits, 33, 64, 32, has_zero_points, has_bias);
+      RunMatMulNBitsTileTest<T>(bits, 33, 64, 32, has_zero_points, has_bias);
+      if (bits == 2) {
+        // Intel's no-bias 128x128 and 128x256 tiles, including the tail-buffer copy.
+        RunMatMulNBitsTileTest<T>(bits, 257, 128, 96, has_zero_points, has_bias);
+        RunMatMulNBitsTileTest<T>(bits, 2049, 256, 32, has_zero_points, has_bias);
+      }
     }
   }
 }
 
 }  // namespace
+
+TEST(WebGpuMatMulNBitsTest, Float16_2Bits_SubgroupMatrixTiles) {
+  RunMatMulNBitsTileTests(2);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float32_2Bits_SubgroupMatrixTiles) {
+  RunMatMulNBitsTileTests<float>(2);
+}
 
 TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SubgroupMatrixTiles) {
   RunMatMulNBitsTileTests(4);

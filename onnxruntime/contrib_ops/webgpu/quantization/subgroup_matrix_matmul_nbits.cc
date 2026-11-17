@@ -361,7 +361,7 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
   uint32_t num_M_tile = CeilDiv(M, tile_m);
   matmul_program.SetDispatchGroupSize(num_N_tile, num_M_tile, 1);
 
-  const int input_b_components = static_cast<int>(nbits == 4 ? kU32Components : 2 * kU32Components);
+  const int input_b_components = static_cast<int>(nbits == 8 ? 2 * kU32Components : kU32Components);
   matmul_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 1},
                             {b, ProgramTensorMetadataDependency::TypeAndRank, input_b_components},
                             {scales, ProgramTensorMetadataDependency::TypeAndRank, 1}})
@@ -461,8 +461,8 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
                                        bool has_weight_idx_indirect) {
   config.reset();
 
-  // Subgroup matrix kernels only support 4-bit/8-bit quantization with block_size 32.
-  if (!((nbits == 4 || nbits == 8) && block_size == 32)) {
+  // Subgroup matrix kernels only support 2/4/8-bit quantization with block_size 32.
+  if (!((nbits == 2 || nbits == 4 || nbits == 8) && block_size == 32)) {
     return false;
   }
 

@@ -5,7 +5,7 @@
 // Uses subgroupMatrixLoad/Store/MultiplyAccumulate for hardware tensor core acceleration
 //
 // A: prepacked layout (from PrepackProgram) - elements arranged for subgroupMatrixLoad
-// B: 4-bit or 8-bit quantized, dequantized into SLM (buf_b) with padded stride
+// B: 2-bit, 4-bit or 8-bit quantized, dequantized into SLM (buf_b) with padded stride
 //
 // Workgroup: 4 wave32 subgroups for a 128x128 tile, or 1/2/4 wave64 subgroups for a
 // 64x64 / 64x128 / 128x64 / 256x64 tile.
@@ -75,7 +75,7 @@ const kQLoRARank: u32 = 32;
 var<workgroup> lora_a: array<f16, BM * kQLoRARank>;
 #endif
 
-#if n_bits == 4
+#if n_bits == 2 || n_bits == 4
 // Dequantize one 16-element K chunk from one B row into buf_b.
 fn dequant_b_to_buf(n_base: u32, k_idx: u32, n_idx: u32, k_chunk: u32) {
 #if has_weight_idx
@@ -96,11 +96,23 @@ fn dequant_b_to_buf(n_base: u32, k_idx: u32, n_idx: u32, k_chunk: u32) {
     let global_n = n_base + n_idx;
     let buf_base = n_idx * SHMEM_STRIDE + k_offset;
     if (global_n < uniforms.N) {
-        let packed_idx = u32((global_n * uniforms.K + k_idx + k_offset) / 8) + weight_offset / 8;
+        const elements_per_word = 32u / n_bits;
+        let packed_idx = (global_n * uniforms.K + k_idx + k_offset) / elements_per_word +
+                         weight_offset / elements_per_word;
         let scale_idx = (global_n * uniforms.K + k_idx + k_offset) / kQuantizationBlockSize + scale_offset;
         let scale = f16(scales_b.getByOffset(scale_idx));
         let zero = mm_read_zero(
             actual_weight_idx, global_n, (k_idx + k_offset) / kQuantizationBlockSize, uniforms.N, uniforms.zero_blocks_per_col);
+#if n_bits == 2
+        let packed_weights = input_b.getByOffset(packed_idx);
+        for (var byte = 0u; byte < 4u; byte++) {
+            let quantized = (vec4<u32>(packed_weights >> (byte * 8u)) >> vec4<u32>(0u, 2u, 4u, 6u)) & vec4<u32>(0x3u);
+            let values = (vec4<f16>(quantized) - vec4<f16>(zero)) * scale;
+            let b = buf_base + byte * 4u;
+            buf_b[b] = values.x; buf_b[b + 1u] = values.y;
+            buf_b[b + 2u] = values.z; buf_b[b + 3u] = values.w;
+        }
+#else
         for (var step: u32 = 0; step < 2u; step++) {
             let packed_weights = input_b.getByOffset(packed_idx + step);
             let w_lo = (vec4<f16>(unpack4xU8(packed_weights & 0x0F0F0F0Fu)) - vec4<f16>(zero)) * scale;
@@ -111,6 +123,7 @@ fn dequant_b_to_buf(n_base: u32, k_idx: u32, n_idx: u32, k_chunk: u32) {
             buf_b[b + 4] = w_lo[2]; buf_b[b + 5] = w_hi[2];
             buf_b[b + 6] = w_lo[3]; buf_b[b + 7] = w_hi[3];
         }
+#endif
     } else {
         for (var i: u32 = 0; i < 16u; i++) {
             buf_b[buf_base + i] = f16(0.0);

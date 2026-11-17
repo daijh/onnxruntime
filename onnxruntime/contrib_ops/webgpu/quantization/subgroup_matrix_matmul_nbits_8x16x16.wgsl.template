@@ -5,7 +5,7 @@
 // Uses subgroupMatrixLoad/Store/MultiplyAccumulate for hardware DPAS acceleration
 //
 // A: prepacked layout (from PrepackProgram) - elements arranged for subgroupMatrixLoad
-// B: 4-bit or 8-bit quantized, dequantized into SLM (tile_b).
+// B: 2-bit, 4-bit or 8-bit quantized, dequantized into SLM (tile_b).
 //
 // Workgroup size and tile_m/tile_n (kTileM x kTileN) are caller-configurable; the number of
 // subgroups per workgroup must equal kTileM / sg_mat_m (i.e. workgroup size = kTileM / sg_mat_m * 32).
@@ -31,9 +31,12 @@
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
 
 // A pack is the load/dequantization unit for eight consecutive K-elements of one B row.
-// It is stored as a u32 for 4-bit weights or a vec2<u32> for 8-bit weights.
+// It is stored as a u32 for 4-bit weights, a vec2<u32> for 8-bit weights, or the low 16 bits of a
+// u32 for 2-bit weights.
 // Four packs form a 32-element quantization block and share its scale and zero point.
-#if n_bits == 4
+#if n_bits == 2
+alias PackT = u32;          // one pack = 16 bits (8 two-bit values) of a u32 word, in the low half
+#elif n_bits == 4
 alias PackT = u32;          // one pack = one nibble-packed u32 word (8 values)
 #elif n_bits == 8
 alias PackT = vec2<u32>;    // one pack = one byte-packed vec2<u32> (8 values)
@@ -97,7 +100,13 @@ fn load_b(row : u32, pack_idx : u32, weight_offset : u32) -> PackT {
   let k_of_b = uniforms.K / kQuantizationBlockSize;
   let packs_per_row = k_of_b * kPacksPerBlock;
   let offset = row * packs_per_row + pack_idx + weight_offset * kPacksPerBlock;
+#if n_bits == 2
+  // Two 16-bit packs share one u32 word.
+  let word = input_b.getByOffset(offset >> 1u);
+  return word >> ((offset & 1u) * 16u);
+#else
   return input_b.getByOffset(offset);
+#endif
 }
 
 // --- Main Compute ---
@@ -150,7 +159,20 @@ $MAIN {
         let scale = load_scale(global_n, k_block_idx, scale_offset);
         let zero_point = mm_read_zero(actual_weight_idx, global_n, k_block_idx,
                                       uniforms.N, uniforms.zero_blocks_per_col);
-#if n_bits == 4
+#if n_bits == 2
+        let lower_bits = (vec4<u32>(packed) >> vec4<u32>(0u, 2u, 4u, 6u)) & vec4<u32>(0x3u);
+        let upper_bits = (vec4<u32>(packed) >> vec4<u32>(8u, 10u, 12u, 14u)) & vec4<u32>(0x3u);
+        let lower = (vec4<output_element_t>(lower_bits) - vec4<output_element_t>(zero_point)) * scale;
+        let upper = (vec4<output_element_t>(upper_bits) - vec4<output_element_t>(zero_point)) * scale;
+        tile_b[tile_b_offset] = lower.x;
+        tile_b[tile_b_offset + 1u] = lower.y;
+        tile_b[tile_b_offset + 2u] = lower.z;
+        tile_b[tile_b_offset + 3u] = lower.w;
+        tile_b[tile_b_offset + 4u] = upper.x;
+        tile_b[tile_b_offset + 5u] = upper.y;
+        tile_b[tile_b_offset + 6u] = upper.z;
+        tile_b[tile_b_offset + 7u] = upper.w;
+#elif n_bits == 4
         let lower =
             (vec4<output_element_t>(unpack4xU8(packed & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero_point)) * scale;
         let upper =

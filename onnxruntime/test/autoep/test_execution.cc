@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +29,7 @@
 #include "test/shared_lib/utils.h"
 #include "test/util/include/api_asserts.h"
 #include "test/util/include/asserts.h"
+#include "test/util/include/file_util.h"
 
 extern std::unique_ptr<Ort::Env> ort_env;
 
@@ -3102,6 +3104,105 @@ TEST(OrtEpLibrary, KernelPluginEp_SessionProfiling) {
 TEST(OrtEpLibrary, KernelPluginEp_RunProfiling) {
   RunKernelPluginEpProfilingTest(ProfilingMode::Run);
 }
+
+#if defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS)
+namespace {
+
+void CheckWebGpuProfile(const std::filesystem::path& path, size_t expected_gpu_events) {
+  auto cleanup = gsl::finally([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  });
+  std::ifstream profile(path);
+  ASSERT_TRUE(profile.is_open()) << path;
+  const auto events = nlohmann::json::parse(profile);
+  size_t gpu_events = 0;
+  bool webgpu_kernel = false;
+  for (const auto& event : events) {
+    if (event.contains("args") && event["args"].value("provider", "") == kWebGpuExecutionProvider) {
+      webgpu_kernel = true;
+    }
+    if (event.value("cat", "") == "Api" && event.contains("args") &&
+        event["args"].contains("cache_key") && event["args"].contains("shapes")) {
+      ++gpu_events;
+      EXPECT_GE(event["ts"].get<int64_t>(), 0);
+      EXPECT_GE(event["dur"].get<int64_t>(), 0);
+    }
+  }
+  EXPECT_TRUE(webgpu_kernel) << "The Mul must execute on WebGPU";
+  EXPECT_EQ(gpu_events, expected_gpu_events) << events.dump();
+}
+
+void RunWebGpuPluginProfilingTest(ProfilingMode mode) {
+  Utils::ExamplePluginInfo info(
+      GetSharedLibraryFileName(ORT_TSTR("onnxruntime_providers_webgpu")),
+      "webgpu_profiling_test", kWebGpuExecutionProvider);
+  RegisteredEpDeviceUniquePtr device;
+  ASSERT_NO_FATAL_FAILURE(Utils::RegisterAndGetExampleEp(*ort_env, info, device));
+  Ort::SessionOptions options;
+  options.AppendExecutionProvider_V2(*ort_env, {Ort::ConstEpDevice(device.get())}, {});
+  options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  const auto prefix = mode == ProfilingMode::Session ? ORT_TSTR("webgpu_session_profile")
+                                                     : ORT_TSTR("webgpu_run_profile");
+  if (mode == ProfilingMode::Session) {
+    options.EnableProfiling(prefix);
+  }
+  Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), options);
+  auto memory_info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  std::array<int64_t, 2> shape{3, 2};
+  std::array<float, 6> data{1, 2, 3, 4, 5, 6};
+  auto input = Ort::Value::CreateTensor<float>(memory_info, data.data(), data.size(), shape.data(), shape.size());
+  const char* input_name = "X";
+  const char* output_name = "Y";
+  Ort::RunOptions run_options;
+  auto run = [&] {
+    auto outputs = session.Run(run_options, &input_name, &input, 1, &output_name, 1);
+    const auto* result = outputs[0].GetTensorData<float>();
+    for (size_t i = 0; i < data.size(); ++i) {
+      EXPECT_FLOAT_EQ(result[i], data[i] * data[i]);
+    }
+  };
+  if (mode == ProfilingMode::Session) {
+    run();
+    run();
+    Ort::AllocatorWithDefaultOptions allocator;
+    auto path = session.EndProfilingAllocated(allocator);
+    ASSERT_NO_FATAL_FAILURE(CheckWebGpuProfile(path.get(), 2));
+    run();  // Profiling has stopped; this run must still succeed.
+  } else {
+    for (int i = 0; i < 2; ++i) {
+      run();  // Interleave unprofiled and profiled runs on the same Session.
+      const auto run_prefix = std::filesystem::path(prefix).native() + ORT_TSTR("_") +
+                              std::filesystem::path(std::to_string(i)).native() + ORT_TSTR("_") +
+                              std::filesystem::path(std::to_string(
+                                                        std::chrono::steady_clock::now().time_since_epoch().count()))
+                                  .native();
+      run_options.EnableProfiling(run_prefix.c_str());
+      run();
+      run_options.DisableProfiling();
+      std::filesystem::path profile_path;
+      for (const auto& entry : std::filesystem::directory_iterator(".")) {
+        if (entry.path().filename().native().starts_with(run_prefix) && entry.path().extension() == ".json") {
+          profile_path = entry.path();
+        }
+      }
+      ASSERT_FALSE(profile_path.empty()) << "No profile produced for run " << i;
+      ASSERT_NO_FATAL_FAILURE(CheckWebGpuProfile(profile_path, 1));
+    }
+    run();
+  }
+}
+
+}  // namespace
+
+TEST(OrtEpLibrary, WebGpuPluginEp_SessionProfiling) {
+  RunWebGpuPluginProfilingTest(ProfilingMode::Session);
+}
+
+TEST(OrtEpLibrary, WebGpuPluginEp_RunProfiling) {
+  RunWebGpuPluginProfilingTest(ProfilingMode::Run);
+}
+#endif
 
 // Creates a session with the example plugin EP and runs a model with a single Costom_Mul node.
 // Uses AppendExecutionProvider_V2 to append the example plugin EP to the session.

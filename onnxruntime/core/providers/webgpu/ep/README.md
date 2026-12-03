@@ -6,7 +6,43 @@ The Session stream and notification bridge lives in `sync_stream.h` and `sync_st
 The Session allocator ABI wrapper and plugin-only stream allocation implementation live in
 `allocator.h` and `allocator.cc` in this folder.
 Shared buffer management and data-transfer implementations remain in the parent directory.
-Native builds exclude this folder.
+Built-in EP builds exclude this folder; native plugin builds include it.
+
+### Separate DLL build
+
+On Windows, build the plugin with:
+
+```powershell
+.\build.bat --config RelWithDebInfo --build_dir .\build\WGPUPlugin --use_webgpu shared_lib --build_shared_lib --update --build --parallel
+```
+
+`--use_webgpu shared_lib` enables the EP API adapters and builds
+`onnxruntime_providers_webgpu.dll`. `--build_shared_lib` also builds the host `onnxruntime.dll`;
+it does not select the EP library kind. `--use_webgpu static_plugin` uses the same adapters
+but links the plugin into the host, while `--use_webgpu` builds the internal EP.
+
+The application registers the DLL with `RegisterExecutionProviderLibrary`, selects its
+`OrtEpDevice`, and appends it to the Session options with `SessionOptionsAppendExecutionProvider_V2`.
+The DLL exports `CreateEpFactories` and `ReleaseEpFactory`, receives the host's public API
+tables, and wraps `WebGpuExecutionProvider` with `Factory` and `Ep`. Kernel registration,
+allocators, transfers, streams, and run notifications cross the plugin ABI. GPU execution
+uses Dawn and the shared WebGPU implementation in the parent folder. Deploy the Dawn and
+DXC runtime dependencies produced by the selected build alongside the plugin.
+
+### Profiling
+
+The plugin supports session profiling (`EnableProfiling`) and run profiling
+(`RunOptionsEnableProfiling`) on hosts with the profiling EP API (ORT 1.25 and later).
+`Ep::CreateProfilerImpl` exposes the internal WebGPU profiler through `OrtEpProfilerImpl`.
+Its start callback reconstructs ORT's profiling time base from the ABI clock offset, and
+its end callback returns GPU events through `ProfilingEventsContainer_AddEvents`.
+
+`OrtRunOptions` is opaque and has no public getter for the profiling flag. The profiler's
+start/end callbacks therefore supply the active state forwarded to both `OnRunStart`
+and `OnRunEnd`. The first internal profiler remains owned by the EP adapter for session
+profiling; subsequent run profilers own their own instances. GPU timestamps require the
+device's timestamp-query feature. Profiling on overlapping Sessions sharing a device
+is unsupported because the context's query state is shared.
 
 ### Design considerations
 

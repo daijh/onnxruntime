@@ -70,6 +70,9 @@ class Ep : public onnxruntime::ep::adapter::Ep {
                                               _In_ const OrtRunOptions* run_options,
                                               _In_ bool sync_stream) noexcept;
 
+  static OrtStatus* ORT_API_CALL CreateProfilerImpl(
+      OrtEp* this_ptr, OrtEpProfilerImpl** profiler) noexcept;
+
   static OrtStatus* ORT_API_CALL IsConcurrentRunSupportedImpl(_In_ OrtEp* this_ptr,
                                                               _Out_ bool* is_concurrent_run_supported) noexcept;
 
@@ -90,6 +93,8 @@ class Ep : public onnxruntime::ep::adapter::Ep {
   Factory& factory_;
   const OrtLogger& logger_;
   Config config_{};
+  bool profiler_created_{false};
+  bool profiling_enabled_{false};
   // Copy of the device allocator's OrtMemoryInfo, created by ORT so it is safe to pass to ORT APIs.
   Ort::MemoryInfo device_memory_info_;
 };

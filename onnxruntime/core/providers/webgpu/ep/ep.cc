@@ -3,6 +3,8 @@
 
 #include "ep.h"
 
+#include <chrono>
+
 #include "allocator.h"
 #include "factory.h"
 #include "sync_stream.h"
@@ -22,6 +24,78 @@ namespace ep {
 
 using onnxruntime::ep::Api;
 
+namespace {
+
+class Profiler : public OrtEpProfilerImpl {
+ public:
+  Profiler(profiling::EpProfiler& impl, bool& enabled,
+           std::unique_ptr<profiling::EpProfiler> owned_impl = {})
+      : OrtEpProfilerImpl{}, impl_{impl}, enabled_{enabled}, owned_impl_{std::move(owned_impl)} {
+    ort_version_supported = ORT_API_VERSION;
+    Release = ReleaseImpl;
+    StartProfiling = StartProfilingImpl;
+    EndProfiling = EndProfilingImpl;
+  }
+
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(Profiler);
+
+ private:
+  static void ORT_API_CALL ReleaseImpl(OrtEpProfilerImpl* this_ptr) noexcept {
+    delete static_cast<Profiler*>(this_ptr);
+  }
+
+  static OrtStatus* ORT_API_CALL StartProfilingImpl(
+      OrtEpProfilerImpl* this_ptr, int64_t start_offset_ns) noexcept {
+    EXCEPTION_TO_RETURNED_STATUS_BEGIN
+    auto& self = *static_cast<Profiler*>(this_ptr);
+    // Reconstruct ORT's start time using the plugin's clock and the ABI-provided offset.
+    self.start_time_ = std::chrono::high_resolution_clock::now() -
+                       std::chrono::duration_cast<TimePoint::duration>(std::chrono::nanoseconds{start_offset_ns});
+    auto status = self.impl_.StartProfiling(self.start_time_);
+    if (!status.IsOK()) {
+      return Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()), status.ErrorMessage().c_str());
+    }
+    self.enabled_ = true;
+    return nullptr;
+    EXCEPTION_TO_RETURNED_STATUS_END
+  }
+
+  static OrtStatus* ORT_API_CALL EndProfilingImpl(
+      OrtEpProfilerImpl* this_ptr, OrtProfilingEventsContainer* container) noexcept {
+    EXCEPTION_TO_RETURNED_STATUS_BEGIN
+    auto& self = *static_cast<Profiler*>(this_ptr);
+    auto reset_enabled = gsl::finally([&] { self.enabled_ = false; });
+    profiling::Events events;
+    self.impl_.EndProfiling(self.start_time_, events);
+    for (const auto& event : events) {
+      InlinedVector<const char*> keys;
+      InlinedVector<const char*> values;
+      keys.reserve(event.args.size());
+      values.reserve(event.args.size());
+      for (const auto& [key, value] : event.args) {
+        keys.push_back(key.c_str());
+        values.push_back(value.c_str());
+      }
+      OrtProfilingEvent* api_event = nullptr;
+      ORT_API_RETURN_IF_ERROR(Api().ep.CreateProfilingEvent(
+          static_cast<OrtProfilingEventCategory>(event.cat), event.pid, event.tid, event.name.c_str(),
+          event.ts, event.dur, keys.data(), values.data(), keys.size(), &api_event));
+      auto release_event = gsl::finally([&] { Api().ep.ReleaseProfilingEvent(api_event); });
+      const OrtProfilingEvent* event_ptr = api_event;
+      ORT_API_RETURN_IF_ERROR(Api().ep.ProfilingEventsContainer_AddEvents(container, &event_ptr, 1));
+    }
+    return nullptr;
+    EXCEPTION_TO_RETURNED_STATUS_END
+  }
+
+  profiling::EpProfiler& impl_;
+  bool& enabled_;
+  std::unique_ptr<profiling::EpProfiler> owned_impl_;
+  TimePoint start_time_{};
+};
+
+}  // namespace
+
 // Constructor
 Ep::Ep(std::unique_ptr<IExecutionProvider> impl, Factory& factory, const OrtLogger& logger, const Config& config)
     : onnxruntime::ep::adapter::Ep{std::move(impl), config.cpu_allocator, config.device_allocator},
@@ -40,6 +114,7 @@ Ep::Ep(std::unique_ptr<IExecutionProvider> impl, Factory& factory, const OrtLogg
   SetDynamicOptions = nullptr;  // Not implemented
   OnRunStart = OnRunStartImpl;
   OnRunEnd = OnRunEndImpl;
+  CreateProfiler = onnxruntime::ep::CurrentOrtApiVersion() >= 25 ? CreateProfilerImpl : nullptr;
   CreateAllocator = CreateAllocatorImpl;
   CreateSyncStreamForDevice = CreateSyncStreamForDeviceImpl;
   GetDefaultMemoryDevice = GetDefaultMemoryDeviceImpl;
@@ -240,7 +315,9 @@ OrtStatus* ORT_API_CALL Ep::OnRunStartImpl(_In_ OrtEp* this_ptr,
                                            _In_ const OrtRunOptions* run_options) noexcept {
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
   onnxruntime::RunOptions options{};
-  // currently only option "gpu_graph_id" is used
+  auto* ep = static_cast<Ep*>(this_ptr);
+  // OrtRunOptions is opaque and has no profiling getter. The profiler ABI supplies the active state.
+  options.enable_profiling = ep->profiling_enabled_;
   auto graph_annotation_str = Api().ort.GetRunConfigEntry(run_options, kOrtRunOptionsConfigCudaGraphAnnotation);
   if (graph_annotation_str != nullptr) {
     auto status = options.config_options.AddConfigEntry(kOrtRunOptionsConfigCudaGraphAnnotation, graph_annotation_str);
@@ -249,7 +326,6 @@ OrtStatus* ORT_API_CALL Ep::OnRunStartImpl(_In_ OrtEp* this_ptr,
                                     status.ErrorMessage().c_str());
     }
   }
-  auto* ep = static_cast<Ep*>(this_ptr);
   auto status = ep->EpImpl()->OnRunStart(options);
   if (!status.IsOK()) {
     return Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()),
@@ -264,10 +340,29 @@ OrtStatus* ORT_API_CALL Ep::OnRunEndImpl(_In_ OrtEp* this_ptr,
                                          _In_ bool sync_stream) noexcept {
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
   auto* ep = static_cast<Ep*>(this_ptr);
-  auto status = ep->EpImpl()->OnRunEnd(sync_stream, {});
+  onnxruntime::RunOptions options{};
+  options.enable_profiling = ep->profiling_enabled_;
+  auto status = ep->EpImpl()->OnRunEnd(sync_stream, options);
   if (!status.IsOK()) {
     return Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()),
                                   status.ErrorMessage().c_str());
+  }
+  return nullptr;
+  EXCEPTION_TO_RETURNED_STATUS_END
+}
+
+OrtStatus* ORT_API_CALL Ep::CreateProfilerImpl(OrtEp* this_ptr, OrtEpProfilerImpl** profiler) noexcept {
+  EXCEPTION_TO_RETURNED_STATUS_BEGIN
+  auto& ep = *static_cast<Ep*>(this_ptr);
+  *profiler = nullptr;
+  if (!ep.profiler_created_) {
+    // The adapter retains the first profiler, which the implementation uses for session profiling.
+    *profiler = new Profiler(*ep.ProfilerImpl(), ep.profiling_enabled_);
+    ep.profiler_created_ = true;
+  } else {
+    auto impl = ep.EpImpl()->GetProfiler();
+    auto* impl_ptr = impl.get();
+    *profiler = new Profiler(*impl_ptr, ep.profiling_enabled_, std::move(impl));
   }
   return nullptr;
   EXCEPTION_TO_RETURNED_STATUS_END

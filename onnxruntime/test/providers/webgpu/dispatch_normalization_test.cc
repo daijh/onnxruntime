@@ -27,6 +27,7 @@
 #include "test/util/include/asserts.h"
 
 #if !defined(DISABLE_CONTRIB_OPS)
+#include "contrib_ops/webgpu/bert/linear_attention.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
 #endif
@@ -157,6 +158,43 @@ class WebGpuDispatchExecutionTest : public ::testing::Test {
   std::unique_ptr<IExecutionProvider> ep_;
 };
 
+TEST_F(WebGpuDispatchExecutionTest, SmallSplitMatMulReusesWeightsAcrossRowsAndHandlesTails) {
+  const auto& context = WebGpuContextFactory::GetContext(0);
+  if (!Ep().DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
+      !context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId)) {
+    GTEST_SKIP() << "Subgroup IDs are not supported";
+  }
+  constexpr uint32_t m = 65, k = 12, n = 20;
+  std::vector<float> a_data(m * k), b_data(k * n), output_data(m * n, 0.f);
+  for (size_t i = 0; i < a_data.size(); ++i) a_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * .125f;
+  for (size_t i = 0; i < b_data.size(); ++i) b_data[i] = static_cast<float>(static_cast<int>(i % 11) - 5) * .0625f;
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), {m, k}, a_buffer.Get(), info);
+  Tensor b(DataTypeImpl::GetType<float>(), {k, n}, b_buffer.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), {m, n}, output_buffer.Get(), info);
+  const Activation activation;
+  for (uint32_t rows : {1u, 2u, 4u, 8u}) {
+    for (uint32_t lanes : {2u, 4u, 8u}) {
+      SCOPED_TRACE(MakeString("rows=", rows, ", lanes=", lanes));
+      MatMulSmallSplitProgram program{activation, false, false, lanes};
+      program.SetRows(rows);
+      program.SetSpecializeUniforms(true).CacheHint(rows, lanes).AddInputs({{&a, ProgramTensorMetadataDependency::Type, 4}, {&b, ProgramTensorMetadataDependency::Type, 4}}).AddOutput({&output, ProgramTensorMetadataDependency::Type, 4}).SetUseSubgroupId(true).SetWorkgroupSize(64).SetDispatchGroupSize(CeilDiv(CeilDiv(m, rows) * (n / 4) * lanes, 64u)).AddUniformVariables({m, n, k});
+      AppendActivationUniformsData(activation, program);
+      ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+      for (uint32_t row = 0; row < m; ++row) {
+        for (uint32_t col = 0; col < n; ++col) {
+          float expected = 0;
+          for (uint32_t inner = 0; inner < k; ++inner) expected += a_data[row * k + inner] * b_data[inner * n + col];
+          ASSERT_NEAR(output_data[row * n + col], expected, 1e-5f);
+        }
+      }
+    }
+  }
+}
+
 TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   constexpr uint32_t M = 4;
   constexpr uint32_t N = 64;
@@ -222,6 +260,75 @@ void CheckResultsAndPadding(gsl::span<const float> output_data, size_t output_si
                           [](float value) { return value == kOutputPaddingCanary; }))
       << "Normalization-added workgroups modified output padding.";
 }
+
+#ifndef DISABLE_CONTRIB_OPS
+TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPreservesPaddingAfterNormalization) {
+  constexpr uint32_t sequence = 16;
+  constexpr uint32_t dimension = 128;
+  constexpr uint32_t tiles = dimension / 4;
+  std::array<uint32_t, 3> physical{tiles, 1, 1};
+  // A small per-axis limit exercises padding without a large model allocation.
+  ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], 31));
+  ASSERT_EQ(physical[0] * physical[1] * physical[2], 36u);
+
+  const auto& context = WebGpuContextFactory::GetContext(0);
+  const int subgroup_min_size = context.DeviceHasFeature(wgpu::FeatureName::Subgroups)
+                                    ? static_cast<int>(context.AdapterInfo().subgroupMinSize)
+                                    : 0;
+  for (int variant : {0, 1}) {
+    const bool use_subgroups = variant != 0;
+    if (use_subgroups && subgroup_min_size == 0) continue;
+    SCOPED_TRACE(variant);
+    // Back an extra batch with valid storage: a missing guard must change the
+    // canaries, not depend on undefined out-of-bounds GPU access being detected.
+    std::vector<float> q_data(2 * sequence * dimension, 1.0f / dimension);
+    std::vector<float> zero_data(q_data.size(), 0.0f);
+    std::vector<float> initial_data(2 * dimension * dimension, 1.0f);
+    constexpr int decay_components = 1;
+    std::vector<float> decay_data(2 * sequence * decay_components, 0.0f);
+    std::vector<float> beta_data(2 * sequence, 1.0f);
+    std::vector<float> output_data(q_data.size(), kOutputPaddingCanary);
+    std::vector<float> state_data(initial_data.size(), kOutputPaddingCanary);
+    auto q_buffer = CreateStorageBuffer(Ep(), q_data);
+    auto zero_buffer = CreateStorageBuffer(Ep(), zero_data);
+    auto initial_buffer = CreateStorageBuffer(Ep(), initial_data);
+    auto decay_buffer = CreateStorageBuffer(Ep(), decay_data);
+    auto beta_buffer = CreateStorageBuffer(Ep(), beta_data);
+    auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+    auto state_buffer = CreateStorageBuffer(Ep(), state_data);
+    const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+    const TensorShape packed_shape{2, sequence, dimension};
+    const TensorShape state_shape{2, 1, dimension, dimension};
+    Tensor q(DataTypeImpl::GetType<float>(), packed_shape, q_buffer.Get(), memory_info);
+    Tensor zero(DataTypeImpl::GetType<float>(), packed_shape, zero_buffer.Get(), memory_info);
+    Tensor initial(DataTypeImpl::GetType<float>(), state_shape, initial_buffer.Get(), memory_info);
+    Tensor decay(DataTypeImpl::GetType<float>(), {2, sequence, decay_components}, decay_buffer.Get(), memory_info);
+    Tensor beta(DataTypeImpl::GetType<float>(), {2, sequence, 1}, beta_buffer.Get(), memory_info);
+    Tensor output(DataTypeImpl::GetType<float>(), packed_shape, output_buffer.Get(), memory_info);
+    Tensor state(DataTypeImpl::GetType<float>(), state_shape, state_buffer.Get(), memory_info);
+    contrib::webgpu::LinearAttentionProgram program{
+        contrib::webgpu::LinearAttentionUpdateRule::GatedDelta, true, false, true, true, true,
+        /*tile_v=*/1, /*components=*/4, use_subgroups ? subgroup_min_size : 0};
+    program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank},
+                       {&zero, ProgramTensorMetadataDependency::TypeAndRank},
+                       {&zero, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                       {&initial, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                       {&decay, ProgramTensorMetadataDependency::TypeAndRank, decay_components},
+                       {&beta, ProgramTensorMetadataDependency::TypeAndRank}})
+        .AddOutputs({{&output, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                     {&state, ProgramTensorMetadataDependency::TypeAndRank, 4}})
+        .AddUniformVariables({{uint32_t{1}}, {uint32_t{1}}, {sequence}, {dimension}, {tiles}, {1.0f}, {tiles}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
+        .SetWorkgroupSize(dimension)
+        .SetDispatchGroupSize(physical[0], physical[1], physical[2])
+        .CacheHint("padding-regression", use_subgroups, subgroup_min_size);
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+    Ep().BufferManager().Download(Ep().Recording(), state_buffer.Get(), state_data.data(), state_data.size() * sizeof(float));
+    // k=0 and decay=0 preserve the unit state; q sums to one.
+    CheckResultsAndPadding(output_data, sequence * dimension, 1.0f);
+    CheckResultsAndPadding(state_data, dimension * dimension, 1.0f);
+  }
+}
+#endif
 
 #if !defined(DISABLE_CONTRIB_OPS)
 void CheckQLoRADownPadding(WebGpuExecutionProvider& ep, bool dp4a, bool subgroups) {

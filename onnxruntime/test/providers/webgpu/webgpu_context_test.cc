@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <string>
@@ -683,6 +684,46 @@ TEST(WebGpuContextTest, CheckedCompletionHandlesEmptyAndPendingEncoders) {
   }
 }
 
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+TEST(WebGpuContextTest, ExecutionProviderSyncCompletesPendingWork) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  auto& recording = webgpu_ep.Recording();
+  wgpu::BufferDescriptor desc{};
+  desc.size = 64;
+  desc.usage = wgpu::BufferUsage::CopyDst;
+  auto buffer = context.Device().CreateBuffer(&desc);
+  for (bool submitted : {false, true}) {
+    context.GetCommandEncoder(recording).ClearBuffer(buffer, 0, desc.size);
+    if (submitted) {
+      ASSERT_STATUS_OK(context.Flush(webgpu_ep.BufferManager(), recording));
+    }
+    ASSERT_STATUS_OK(ep->Sync());
+    EXPECT_EQ(recording.command_encoder, nullptr);
+    EXPECT_FALSE(recording.has_unsubmitted_work.load(std::memory_order_relaxed));
+    ExpectQueueCompleted(context);
+  }
+}
+
+TEST(WebGpuContextTest, ExecutionProviderSyncReportsDeferredDispatchFailure) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  webgpu::DispatchCommandInfo invalid_dispatch;
+  invalid_dispatch.program_key = "sync-missing-pipeline";
+  webgpu_ep.Recording().deferred_dispatches.push_back(std::move(invalid_dispatch));
+  webgpu_ep.Recording().has_unsubmitted_work.store(true, std::memory_order_relaxed);
+  const auto status = ep->Sync();
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("No cached or pending pipeline"));
+  ExpectQueueCompleted(context);
+  ASSERT_STATUS_OK(ep->Sync());
+}
+#endif
+
 TEST(WebGpuContextTest, CheckedCompletionSubmitsAndWaitsForCopies) {
   ConfigOptions options;
   auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
@@ -721,6 +762,68 @@ TEST(WebGpuContextTest, CheckedCompletionSubmitsAndWaitsForCopies) {
     destination.Unmap();
   }
 }
+
+TEST(WebGpuContextTest, RepeatedReadbackHandlesChangingSizesAndContents) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  auto& manager = webgpu_ep.BufferManager();
+  auto& recording = webgpu_ep.Recording();
+  context.PushErrorScope();
+  for (uint32_t iteration = 0; iteration < 3; ++iteration) {
+    for (size_t size : {1u, 2u, 3u, 7u, 17u, 257u, 73728u, 1048576u, 1048580u, 16u}) {
+      SCOPED_TRACE(testing::Message() << "size=" << size << ", iteration=" << iteration);
+      wgpu::BufferDescriptor desc{};
+      desc.size = (size + 15) / 16 * 16;
+      desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+      auto buffer = context.Device().CreateBuffer(&desc);
+      InlinedVector<uint8_t> expected(size), actual(size);
+      for (size_t i = 0; i < size; ++i) expected[i] = static_cast<uint8_t>(i * 31 + iteration * 7);
+      manager.Upload(recording, expected.data(), buffer.Get(), size);
+      manager.Download(recording, buffer.Get(), actual.data(), size);
+      EXPECT_EQ(actual, expected);
+    }
+  }
+  ASSERT_STATUS_OK(context.PopErrorScope());
+}
+
+#if !defined(__wasm__)
+TEST(WebGpuContextTest, ConcurrentReadbacksKeepBuffersExclusive) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  std::array<std::string, 2> failures;
+  std::latch start{2};
+  auto run = [&](size_t thread_index) {
+    start.count_down();
+    start.wait();
+    try {
+      webgpu::CommandRecordingState recording;
+      auto& manager = webgpu_ep.BufferManager();
+      for (uint32_t iteration = 0; iteration < 16; ++iteration) {
+        const size_t size = thread_index == 0 ? 65536 : 73728;
+        wgpu::BufferDescriptor desc{};
+        desc.size = size;
+        desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+        auto buffer = context.Device().CreateBuffer(&desc);
+        InlinedVector<uint8_t> expected(size, static_cast<uint8_t>(thread_index * 64 + iteration)), actual(size);
+        manager.Upload(recording, expected.data(), buffer.Get(), size);
+        manager.Download(recording, buffer.Get(), actual.data(), size);
+        if (actual != expected) failures[thread_index] = "readback contents differ";
+      }
+    } catch (const std::exception& ex) {
+      failures[thread_index] = ex.what();
+    }
+  };
+  std::thread first(run, 0), second(run, 1);
+  first.join();
+  second.join();
+  EXPECT_TRUE(failures[0].empty()) << failures[0];
+  EXPECT_TRUE(failures[1].empty()) << failures[1];
+}
+#endif
 
 TEST(WebGpuContextTest, CheckedCompletionEncodesDeferredDispatch) {
   TestCopyAfterDeferredDispatch(true, true);

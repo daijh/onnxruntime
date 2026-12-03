@@ -11,6 +11,9 @@
 namespace onnxruntime {
 namespace webgpu {
 
+Status ComputeGlobalAveragePoolNhwc(ComputeContext& context, const Tensor& input, Tensor& output,
+                                    const Tensor* residual = nullptr, bool single_pass = false);
+
 class PoolProgram final : public Program<PoolProgram> {
  public:
   // `lp_p` is the LpPool p-norm order; it is ignored for MaxPool and AveragePool.

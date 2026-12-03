@@ -51,6 +51,8 @@
 #include "core/optimizer/gemm_sum_fusion.h"
 #include "core/optimizer/gemm_transpose_fusion.h"
 #include "core/optimizer/group_query_attention_fusion.h"
+#include "core/optimizer/hard_swish_fusion.h"
+#include "core/optimizer/squeeze_excitation_fusion.h"
 #include "core/optimizer/identical_children_consolidation.h"
 #include "core/optimizer/identity_elimination.h"
 #include "core/optimizer/label_encoder_fusion.h"
@@ -391,7 +393,13 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<MatMulIntegerToFloatFusion>(cpu_dml_eps));
       transformers.emplace_back(std::make_unique<DynamicQuantizeMatMulFusion>(cpu_ep));
 
+      transformers.emplace_back(std::make_unique<HardSwishFusion>(
+          InlinedHashSet<std::string_view>{onnxruntime::kWebGpuExecutionProvider}));
       transformers.emplace_back(std::make_unique<ConvActivationFusion>(cpu_js_webgpu_eps));
+      if (session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_fusion", "0") == "1") {
+        transformers.emplace_back(std::make_unique<SqueezeExcitationFusion>(
+            session_options.config_options.GetConfigOrDefault("optimization.enable_webgpu_se_projection_fusion", "0") == "1"));
+      }
 
       transformers.emplace_back(std::make_unique<GeluFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<LayerNormFusion>(cpu_cuda_dml_webgpu_eps, level));

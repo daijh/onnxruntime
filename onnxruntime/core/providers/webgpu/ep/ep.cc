@@ -115,6 +115,7 @@ Ep::Ep(std::unique_ptr<IExecutionProvider> impl, Factory& factory, const OrtLogg
   OnRunStart = OnRunStartImpl;
   OnRunEnd = OnRunEndImpl;
   CreateProfiler = onnxruntime::ep::CurrentOrtApiVersion() >= 25 ? CreateProfilerImpl : nullptr;
+  Sync = onnxruntime::ep::CurrentOrtApiVersion() >= 25 ? SyncImpl : nullptr;
   CreateAllocator = CreateAllocatorImpl;
   CreateSyncStreamForDevice = CreateSyncStreamForDeviceImpl;
   GetDefaultMemoryDevice = GetDefaultMemoryDeviceImpl;
@@ -371,6 +372,16 @@ OrtStatus* ORT_API_CALL Ep::CreateProfilerImpl(OrtEp* this_ptr, OrtEpProfilerImp
 OrtStatus* ORT_API_CALL Ep::IsConcurrentRunSupportedImpl(_In_ OrtEp* /*this_ptr*/, _Out_ bool* is_concurrent_run_supported) noexcept {
   *is_concurrent_run_supported = false;
   return nullptr;
+}
+
+OrtStatus* ORT_API_CALL Ep::SyncImpl(OrtEp* this_ptr) noexcept {
+  EXCEPTION_TO_RETURNED_STATUS_BEGIN
+  auto status = static_cast<Ep*>(this_ptr)->EpImpl()->Sync();
+  if (!status.IsOK()) {
+    return Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()), status.ErrorMessage().c_str());
+  }
+  return nullptr;
+  EXCEPTION_TO_RETURNED_STATUS_END
 }
 
 bool ORT_API_CALL Ep::IsGraphCaptureEnabledImpl(_In_ const OrtEp* this_ptr) noexcept {

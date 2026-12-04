@@ -73,6 +73,8 @@ class Ep : public onnxruntime::ep::adapter::Ep {
   static OrtStatus* ORT_API_CALL CreateProfilerImpl(
       OrtEp* this_ptr, OrtEpProfilerImpl** profiler) noexcept;
 
+  static OrtStatus* ORT_API_CALL SyncImpl(OrtEp* this_ptr) noexcept;
+
   static OrtStatus* ORT_API_CALL IsConcurrentRunSupportedImpl(_In_ OrtEp* this_ptr,
                                                               _Out_ bool* is_concurrent_run_supported) noexcept;
 

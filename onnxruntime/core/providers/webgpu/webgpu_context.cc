@@ -572,6 +572,8 @@ ID3D12Device* WebGpuContext::WeightLoadingD3D12Device() const {
 #endif
 
 Status WebGpuContext::Wait(wgpu::Future f) {
+  ScopedCpuProfilingEvent profile{*this, "WebGPU.Wait"};
+  if (profile.Enabled()) profile.AddArg("busy_wait", "0");
   auto status = instance_.WaitAny(f, UINT64_MAX);
   if (status == wgpu::WaitStatus::Success) {
     return Status::OK();
@@ -1030,7 +1032,7 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
         const_cast<void*>(program.IndirectDispatchTensor()->DataRaw()));
   }
   // Capture profiling info now (shapes must be read while tensors are alive); replayed in flush.
-  if (is_profiling_) {
+  if (is_profiling_ || CpuProfilingEnabled()) {
     command.pending_kernel_info.emplace(context.NodeName(), context.OpType(), program.Name(),
                                         key, inputs, outputs);
   }
@@ -1260,6 +1262,8 @@ void WebGpuContext::StartProfiling() {
 }
 
 void WebGpuContext::CollectProfilingData(profiling::Events& events) {
+  ScopedCpuProfilingEvent collect_profile{*this, "WebGPU.Profiling.Collect"};
+  if (collect_profile.Enabled()) collect_profile.AddArg("query_batches", std::to_string(pending_queries_.size()));
   if (!pending_queries_.empty()) {
     // Shift GPU timestamps (which start from 0 at the first submit) onto the ORT
     // profiler's CPU timeline by adding the CPU elapsed time from profiling_start_time_
@@ -1277,25 +1281,34 @@ void WebGpuContext::CollectProfilingData(profiling::Events& events) {
         std::string message{};
       } map_async_result;
 
-      ORT_THROW_IF_ERROR(Wait(query_read_buffer.MapAsync(
-          wgpu::MapMode::Read,
-          0,
-          static_cast<size_t>(query_read_buffer.GetSize()),
-          wgpu::CallbackMode::WaitAnyOnly,
-          // Note: Don't throw from a Dawn callback.
-          [](wgpu::MapAsyncStatus status, wgpu::StringView message, MapAsyncResult* result) noexcept {
-            result->status = status;
-            if (auto message_sv = static_cast<std::string_view>(message);
-                !message_sv.empty()) {
-              result->message = std::string{message_sv};
-            }
-          },
-          &map_async_result)));
+      {
+        ScopedCpuProfilingEvent map_profile{*this, "WebGPU.Profiling.MapQueries"};
+        if (map_profile.Enabled()) {
+          map_profile.AddArg("bytes", std::to_string(query_read_buffer.GetSize()));
+          map_profile.AddArg("dispatches", std::to_string(pending_kernels.size()));
+        }
+        ORT_THROW_IF_ERROR(Wait(query_read_buffer.MapAsync(
+            wgpu::MapMode::Read,
+            0,
+            static_cast<size_t>(query_read_buffer.GetSize()),
+            wgpu::CallbackMode::WaitAnyOnly,
+            // Note: Don't throw from a Dawn callback.
+            [](wgpu::MapAsyncStatus status, wgpu::StringView message, MapAsyncResult* result) noexcept {
+              result->status = status;
+              if (auto message_sv = static_cast<std::string_view>(message);
+                  !message_sv.empty()) {
+                result->message = std::string{message_sv};
+              }
+            },
+            &map_async_result)));
 
-      ORT_ENFORCE(map_async_result.status == wgpu::MapAsyncStatus::Success,
-                  "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
-                  static_cast<int>(map_async_result.status), ", message: ", map_async_result.message);
+        ORT_ENFORCE(map_async_result.status == wgpu::MapAsyncStatus::Success,
+                    "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
+                    static_cast<int>(map_async_result.status), ", message: ", map_async_result.message);
+      }
 
+      ScopedCpuProfilingEvent process_profile{*this, "WebGPU.Profiling.ProcessQueries"};
+      if (process_profile.Enabled()) process_profile.AddArg("events", std::to_string(pending_kernels.size()));
       auto mapped_data = static_cast<const uint64_t*>(query_read_buffer.GetConstMappedRange());
 
       for (size_t i = 0; i < pending_kernels.size(); i++) {
@@ -1346,6 +1359,31 @@ void WebGpuContext::CollectProfilingData() {
   CollectProfilingData(events_);
 }
 
+void WebGpuContext::StartCpuProfiling() {
+  std::lock_guard<std::mutex> lock{cpu_profiling_mutex_};
+  cpu_events_.clear();
+  cpu_profiling_enabled_.store(true, std::memory_order_relaxed);
+}
+
+void WebGpuContext::EndCpuProfiling(profiling::Events& events) {
+  std::lock_guard<std::mutex> lock{cpu_profiling_mutex_};
+  cpu_profiling_enabled_.store(false, std::memory_order_relaxed);
+  events.insert(events.end(), std::make_move_iterator(cpu_events_.begin()),
+                std::make_move_iterator(cpu_events_.end()));
+  cpu_events_.clear();
+}
+
+void WebGpuContext::RecordCpuProfilingEvent(std::string_view name, TimePoint start,
+                                            InlinedHashMap<std::string, std::string> args) {
+  const auto end = std::chrono::high_resolution_clock::now();
+  std::lock_guard<std::mutex> lock{cpu_profiling_mutex_};
+  if (!CpuProfilingEnabled()) return;
+  args.emplace("timing", "cpu");
+  cpu_events_.emplace_back(profiling::API_EVENT, onnxruntime::logging::GetProcessId(), onnxruntime::logging::GetThreadId(),
+                           std::string{name}, TimeDiffMicroSeconds(profiling_start_time_, start),
+                           TimeDiffMicroSeconds(start, end), std::move(args));
+}
+
 void WebGpuContext::EndProfiling(TimePoint /* tp */, profiling::Events& events) {
   // This function is called when no active inference is ongoing.
   ORT_ENFORCE(!is_profiling_, "Profiling is ongoing in an inference run.");
@@ -1366,6 +1404,7 @@ void WebGpuContext::EndProfiling(TimePoint /* tp */, profiling::Events& events) 
 void WebGpuContext::PushErrorScope(wgpu::ErrorFilter filter) { device_.PushErrorScope(filter); }
 
 Status WebGpuContext::PopErrorScope() {
+  ScopedCpuProfilingEvent profile{*this, "WebGPU.PopErrorScope"};
   // A failed WaitAny does not cancel the callback. Let Dawn retain its result until it fires.
   auto status = std::make_shared<Status>();
   ORT_RETURN_IF_ERROR(Wait(device_.PopErrorScope(
@@ -1480,6 +1519,11 @@ Status WebGpuContext::RunAndWaitChecked(const webgpu::BufferManager& buffer_mgr,
 
 Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
                             CommandRecordingState& recording) {
+  ScopedCpuProfilingEvent flush_profile{*this, "WebGPU.Flush"};
+  if (flush_profile.Enabled()) {
+    flush_profile.AddArg("deferred_dispatches", std::to_string(recording.deferred_dispatches.size()));
+    flush_profile.AddArg("encoded_dispatches", std::to_string(recording.num_pending_dispatches));
+  }
   // Graph runs and prepacking can release allocator/uniform buffers into the shared manager.
   // Retire this recording in both managers, keeping graph cache policy local to the active one.
   const auto refresh_pending_buffers = [&]() {
@@ -1506,6 +1550,11 @@ Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
 
   if (is_profiling_ && recording.num_pending_dispatches > 0 &&
       recording.graph_capture_state != GraphCaptureState::Capturing) {
+    ScopedCpuProfilingEvent resolve_profile{*this, "WebGPU.Profiling.ResolveQueries"};
+    if (resolve_profile.Enabled()) {
+      resolve_profile.AddArg("command_buffer_id", std::to_string(CommandBufferProfilingId(recording)));
+      resolve_profile.AddArg("dispatches", std::to_string(recording.num_pending_dispatches));
+    }
     ORT_ENFORCE(recording.num_pending_dispatches == recording.pending_kernels.size(),
                 "Number of pending dispatches (", recording.num_pending_dispatches,
                 ") does not match pending kernels size (", recording.pending_kernels.size(), ")");
@@ -1539,8 +1588,24 @@ Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
     pending_queries_.emplace_back(std::move(recording.pending_kernels), query_read_buffer);
     recording.pending_kernels.clear();
   }
-  auto command_buffer = recording.command_encoder.Finish();
-  device_queue_.Submit(1, &command_buffer);
+  wgpu::CommandBuffer command_buffer;
+  {
+    ScopedCpuProfilingEvent profile{*this, "WebGPU.CommandBuffer.Finish"};
+    if (profile.Enabled()) {
+      profile.AddArg("command_buffer_id", std::to_string(CommandBufferProfilingId(recording)));
+      profile.AddArg("dispatches", std::to_string(recording.num_pending_dispatches));
+    }
+    command_buffer = recording.command_encoder.Finish();
+  }
+  {
+    ScopedCpuProfilingEvent profile{*this, "WebGPU.Submit"};
+    if (profile.Enabled()) {
+      profile.AddArg("command_buffers", "1");
+      profile.AddArg("command_buffer_id", std::to_string(CommandBufferProfilingId(recording)));
+      profile.AddArg("dispatches", std::to_string(recording.num_pending_dispatches));
+    }
+    device_queue_.Submit(1, &command_buffer);
+  }
   refresh_pending_buffers();
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
   std::vector<std::function<void()>> pending_release_callbacks;
@@ -1554,6 +1619,7 @@ Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
   }
 #endif
   recording.command_encoder = nullptr;
+  recording.profiling_command_buffer_id = 0;
   recording.num_pending_dispatches = 0;
   return status;
 }
@@ -1602,9 +1668,28 @@ wgpu::BindGroup WebGpuContext::CreateBindGroup(const std::vector<WGPUBuffer>& bi
 
 void WebGpuContext::DispatchCommand(const webgpu::DispatchCommandInfo& command,
                                     CommandRecordingState& recording) {
+  ScopedCpuProfilingEvent profile{*this, "WebGPU.Dispatch"};
+  if (profile.Enabled()) {
+    profile.AddArg("indirect", command.indirect_buffer != nullptr ? "1" : "0");
+    profile.AddArg("workgroups", std::to_string(command.dispatch_group[0]) + "," +
+                                     std::to_string(command.dispatch_group[1]) + "," +
+                                     std::to_string(command.dispatch_group[2]));
+    const PendingKernelInfo* info = command.pending_kernel_info ? &*command.pending_kernel_info : nullptr;
+    // Deferred encoding moves the current kernel's metadata into the query batch before dispatch.
+    if (info && info->name.empty() && !recording.pending_kernels.empty()) {
+      info = &recording.pending_kernels.back();
+    }
+    if (info) {
+      profile.AddArg("kernel", info->name);
+      profile.AddArg("cache_key", info->cache_key);
+    }
+  }
   ORT_ENFORCE(command.compute_pipeline.has_value());
   ORT_ENFORCE(command.bind_group != nullptr);
   const auto& compute_pass_encoder = GetComputePassEncoder(recording);
+  if (profile.Enabled()) {
+    profile.AddArg("command_buffer_id", std::to_string(CommandBufferProfilingId(recording)));
+  }
   WriteTimestamp(recording, recording.num_pending_dispatches * 2);
   compute_pass_encoder.SetPipeline(*command.compute_pipeline);
   compute_pass_encoder.SetBindGroup(0, command.bind_group);

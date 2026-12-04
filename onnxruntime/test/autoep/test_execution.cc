@@ -3108,7 +3108,7 @@ TEST(OrtEpLibrary, KernelPluginEp_RunProfiling) {
 #if defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS)
 namespace {
 
-void CheckWebGpuProfile(const std::filesystem::path& path, size_t expected_gpu_events) {
+void CheckWebGpuProfile(const std::filesystem::path& path, size_t expected_gpu_events, bool batched) {
   auto cleanup = gsl::finally([&] {
     std::error_code ec;
     std::filesystem::remove(path, ec);
@@ -3117,6 +3117,16 @@ void CheckWebGpuProfile(const std::filesystem::path& path, size_t expected_gpu_e
   ASSERT_TRUE(profile.is_open()) << path;
   const auto events = nlohmann::json::parse(profile);
   size_t gpu_events = 0;
+  std::unordered_map<std::string, size_t> cpu_events;
+  size_t upload_bytes = 0;
+  size_t download_bytes = 0;
+  bool batched_upload = false;
+  std::unordered_map<std::string, nlohmann::json> finishes;
+  std::unordered_map<std::string, nlohmann::json> submits;
+  std::unordered_map<std::string, size_t> dispatch_counts;
+  std::unordered_map<std::string, int64_t> last_dispatch_end;
+  std::vector<nlohmann::json> run_ends;
+  std::vector<nlohmann::json> collections;
   bool webgpu_kernel = false;
   for (const auto& event : events) {
     if (event.contains("args") && event["args"].value("provider", "") == kWebGpuExecutionProvider) {
@@ -3128,12 +3138,85 @@ void CheckWebGpuProfile(const std::filesystem::path& path, size_t expected_gpu_e
       EXPECT_GE(event["ts"].get<int64_t>(), 0);
       EXPECT_GE(event["dur"].get<int64_t>(), 0);
     }
+    const auto name = event.value("name", "");
+    if (name.starts_with("WebGPU.")) {
+      ++cpu_events[name];
+      EXPECT_EQ(event["cat"], "Api");
+      EXPECT_EQ(event["args"]["timing"], "cpu");
+      EXPECT_GE(event["ts"].get<int64_t>(), 0);
+      EXPECT_GE(event["dur"].get<int64_t>(), 0);
+      EXPECT_GT(event["pid"].get<int>(), 0);
+      EXPECT_GT(event["tid"].get<int>(), 0);
+      if (name == "WebGPU.CopyTo") {
+        upload_bytes += std::stoull(event["args"]["bytes"].get<std::string>());
+        batched_upload |= event["args"].value("tensors", "") == "2";
+      } else if (name == "WebGPU.CopyFrom") {
+        download_bytes += std::stoull(event["args"]["bytes"].get<std::string>());
+      } else if (name == "WebGPU.OnRunEnd") {
+        run_ends.push_back(event);
+      } else if (name == "WebGPU.Profiling.Collect") {
+        collections.push_back(event);
+      } else if (name == "WebGPU.Submit") {
+        EXPECT_EQ(event["args"]["command_buffers"], "1");
+        const auto id = event["args"]["command_buffer_id"].get<std::string>();
+        EXPECT_NE(id, "0");
+        EXPECT_TRUE(submits.emplace(id, event).second);
+      } else if (name == "WebGPU.CommandBuffer.Finish") {
+        const auto id = event["args"]["command_buffer_id"].get<std::string>();
+        EXPECT_TRUE(finishes.emplace(id, event).second);
+      } else if (name == "WebGPU.Dispatch") {
+        EXPECT_EQ(event["args"]["indirect"], "0");
+        EXPECT_TRUE(event["args"].contains("workgroups"));
+        EXPECT_FALSE(event["args"]["kernel"].get<std::string>().empty());
+        EXPECT_TRUE(event["args"].contains("cache_key"));
+        const auto id = event["args"]["command_buffer_id"].get<std::string>();
+        ++dispatch_counts[id];
+        last_dispatch_end[id] = std::max(last_dispatch_end[id],
+                                         event["ts"].get<int64_t>() + event["dur"].get<int64_t>());
+      }
+    }
   }
   EXPECT_TRUE(webgpu_kernel) << "The Mul must execute on WebGPU";
   EXPECT_EQ(gpu_events, expected_gpu_events) << events.dump();
+  EXPECT_GE(cpu_events["WebGPU.CopyTo"], expected_gpu_events);
+  EXPECT_EQ(cpu_events["WebGPU.CopyFrom"], expected_gpu_events);
+  EXPECT_GE(cpu_events["WebGPU.Submit"], expected_gpu_events);
+  EXPECT_EQ(cpu_events["WebGPU.Dispatch"], expected_gpu_events);
+  EXPECT_EQ(cpu_events["WebGPU.OnRunStart"], expected_gpu_events);
+  EXPECT_EQ(cpu_events["WebGPU.OnRunEnd"], expected_gpu_events);
+  EXPECT_GE(cpu_events["WebGPU.Flush"], expected_gpu_events);
+  EXPECT_GE(cpu_events["WebGPU.Profiling.Collect"], expected_gpu_events);
+  EXPECT_GE(cpu_events["WebGPU.Profiling.ResolveQueries"], expected_gpu_events);
+  EXPECT_GE(cpu_events["WebGPU.Profiling.MapQueries"], expected_gpu_events);
+  EXPECT_EQ(cpu_events["WebGPU.Profiling.MapQueries"], cpu_events["WebGPU.Profiling.ProcessQueries"]);
+  EXPECT_GE(cpu_events["WebGPU.Wait"], cpu_events["WebGPU.Profiling.MapQueries"]);
+  for (const auto& collection : collections) {
+    EXPECT_TRUE(std::any_of(run_ends.begin(), run_ends.end(), [&](const auto& run_end) {
+      return collection["ts"].template get<int64_t>() >= run_end["ts"].template get<int64_t>() &&
+             collection["ts"].template get<int64_t>() + collection["dur"].template get<int64_t>() <=
+                 run_end["ts"].template get<int64_t>() + run_end["dur"].template get<int64_t>();
+    }));
+  }
+  EXPECT_GE(upload_bytes, expected_gpu_events * (batched ? 48 : 24));
+  EXPECT_EQ(download_bytes, expected_gpu_events * 24);
+  if (batched) EXPECT_TRUE(batched_upload);
+  EXPECT_EQ(finishes.size(), submits.size());
+  for (const auto& [id, submit] : submits) {
+    ASSERT_TRUE(finishes.contains(id));
+    const auto& finish = finishes.at(id);
+    EXPECT_LE(finish["ts"].get<int64_t>() + finish["dur"].get<int64_t>(), submit["ts"].get<int64_t>());
+    const auto dispatch = dispatch_counts.find(id);
+    const auto count = dispatch == dispatch_counts.end() ? 0 : dispatch->second;
+    EXPECT_EQ(std::stoull(submit["args"]["dispatches"].get<std::string>()), count);
+    EXPECT_LE(last_dispatch_end[id], finish["ts"].get<int64_t>());
+  }
+  for (const auto& [id, count] : dispatch_counts) {
+    EXPECT_TRUE(submits.contains(id)) << "Dispatch command buffer was never submitted: " << id;
+    EXPECT_GT(count, 0u);
+  }
 }
 
-void RunWebGpuPluginProfilingTest(ProfilingMode mode) {
+void RunWebGpuPluginProfilingTest(ProfilingMode mode, bool batched = false) {
   Utils::ExamplePluginInfo info(
       GetSharedLibraryFileName(ORT_TSTR("onnxruntime_providers_webgpu")),
       "webgpu_profiling_test", kWebGpuExecutionProvider);
@@ -3147,16 +3230,27 @@ void RunWebGpuPluginProfilingTest(ProfilingMode mode) {
   if (mode == ProfilingMode::Session) {
     options.EnableProfiling(prefix);
   }
-  Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), options);
+  ONNX_NAMESPACE::ModelProto model;
+  ASSERT_NO_FATAL_FAILURE(LoadModelProtoFromFile(ORT_TSTR("testdata/mul_1.onnx"), model));
+  if (batched) {
+    auto* second_input = model.mutable_graph()->add_input();
+    second_input->CopyFrom(model.graph().input(0));
+    second_input->set_name(model.graph().node(0).input(1));
+    model.mutable_graph()->clear_initializer();
+  }
+  const auto model_bytes = model.SerializeAsString();
+  Ort::Session session(*ort_env, model_bytes.data(), model_bytes.size(), options);
   auto memory_info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
   std::array<int64_t, 2> shape{3, 2};
   std::array<float, 6> data{1, 2, 3, 4, 5, 6};
   auto input = Ort::Value::CreateTensor<float>(memory_info, data.data(), data.size(), shape.data(), shape.size());
-  const char* input_name = "X";
+  auto second_input = Ort::Value::CreateTensor<float>(memory_info, data.data(), data.size(), shape.data(), shape.size());
+  std::array<const char*, 2> input_names{"X", model.graph().node(0).input(1).c_str()};
+  std::array<Ort::Value, 2> inputs{std::move(input), std::move(second_input)};
   const char* output_name = "Y";
   Ort::RunOptions run_options;
   auto run = [&] {
-    auto outputs = session.Run(run_options, &input_name, &input, 1, &output_name, 1);
+    auto outputs = session.Run(run_options, input_names.data(), inputs.data(), batched ? 2 : 1, &output_name, 1);
     const auto* result = outputs[0].GetTensorData<float>();
     for (size_t i = 0; i < data.size(); ++i) {
       EXPECT_FLOAT_EQ(result[i], data[i] * data[i]);
@@ -3167,7 +3261,7 @@ void RunWebGpuPluginProfilingTest(ProfilingMode mode) {
     run();
     Ort::AllocatorWithDefaultOptions allocator;
     auto path = session.EndProfilingAllocated(allocator);
-    ASSERT_NO_FATAL_FAILURE(CheckWebGpuProfile(path.get(), 2));
+    ASSERT_NO_FATAL_FAILURE(CheckWebGpuProfile(path.get(), 2, batched));
     run();  // Profiling has stopped; this run must still succeed.
   } else {
     for (int i = 0; i < 2; ++i) {
@@ -3187,7 +3281,7 @@ void RunWebGpuPluginProfilingTest(ProfilingMode mode) {
         }
       }
       ASSERT_FALSE(profile_path.empty()) << "No profile produced for run " << i;
-      ASSERT_NO_FATAL_FAILURE(CheckWebGpuProfile(profile_path, 1));
+      ASSERT_NO_FATAL_FAILURE(CheckWebGpuProfile(profile_path, 1, batched));
     }
     run();
   }
@@ -3201,6 +3295,14 @@ TEST(OrtEpLibrary, WebGpuPluginEp_SessionProfiling) {
 
 TEST(OrtEpLibrary, WebGpuPluginEp_RunProfiling) {
   RunWebGpuPluginProfilingTest(ProfilingMode::Run);
+}
+
+TEST(OrtEpLibrary, WebGpuPluginEp_SessionProfilingBatchedTransfers) {
+  RunWebGpuPluginProfilingTest(ProfilingMode::Session, true);
+}
+
+TEST(OrtEpLibrary, WebGpuPluginEp_RunProfilingBatchedTransfers) {
+  RunWebGpuPluginProfilingTest(ProfilingMode::Run, true);
 }
 #endif
 

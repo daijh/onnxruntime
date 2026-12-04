@@ -1,12 +1,16 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <gsl/util>
+#include "nlohmann/json.hpp"
 
 #include "core/session/onnxruntime_cxx_api.h"
 
@@ -27,7 +31,8 @@ namespace test {
 // Uses mul_1.onnx (Y = X * [1,2,3,4,5,6]) with IO Binding so that GPU memory addresses
 // are stable across runs. The first Run() triggers warm-up + capture; the second Run()
 // exercises the replay path with different input values.
-TEST(PluginEpGraphCapture, WebGpuGraphCaptureAndReplay) {
+namespace {
+void RunWebGpuGraphCaptureAndReplay(bool profiling) {
   // Register the plugin EP library and get the OrtEpDevice for webgpu ep
   const char* ep_lib_registration_name = "webgpu_ep_library";
   std::filesystem::path ep_lib_path = GetSharedLibraryFileName(ORT_TSTR("onnxruntime_providers_webgpu"));
@@ -42,6 +47,7 @@ TEST(PluginEpGraphCapture, WebGpuGraphCaptureAndReplay) {
     std::unordered_map<std::string, std::string> ep_options;
     ep_options["enableGraphCapture"] = "1";
     session_options.AppendExecutionProvider_V2(*ort_env, {webgpu_ep_device}, ep_options);
+    if (profiling) session_options.EnableProfiling(ORT_TSTR("webgpu_capture_profile"));
 
     Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), session_options);
 
@@ -119,7 +125,65 @@ TEST(PluginEpGraphCapture, WebGpuGraphCaptureAndReplay) {
         EXPECT_FLOAT_EQ(output_data[i], expected[i]) << "Replay run mismatch at index " << i;
       }
     }
+    if (profiling) {
+      Ort::AllocatorWithDefaultOptions allocator;
+      auto path = session.EndProfilingAllocated(allocator);
+      auto cleanup = gsl::finally([&] {
+        std::error_code ec;
+        std::filesystem::remove(path.get(), ec);
+      });
+      std::ifstream profile(path.get());
+      ASSERT_TRUE(profile.is_open());
+      const auto events = nlohmann::json::parse(profile);
+      std::unordered_map<std::string, size_t> submits;
+      std::unordered_map<std::string, size_t> dispatches;
+      size_t readbacks = 0;
+      size_t replays = 0;
+      std::vector<nlohmann::json> syncs;
+      std::vector<nlohmann::json> waits;
+      for (const auto& event : events) {
+        const auto name = event.value("name", "");
+        if (name == "WebGPU.Submit") {
+          ++submits[event["args"]["command_buffer_id"].get<std::string>()];
+        } else if (name == "WebGPU.Dispatch") {
+          ++dispatches[event["args"]["command_buffer_id"].get<std::string>()];
+        } else if (name == "WebGPU.CopyFrom") {
+          ++readbacks;
+        } else if (name == "WebGPU.ReplayGraph") {
+          ++replays;
+        } else if (name == "WebGPU.Sync") {
+          syncs.push_back(event);
+        } else if (name == "WebGPU.Wait") {
+          waits.push_back(event);
+        }
+      }
+      EXPECT_EQ(readbacks, 2u);
+      EXPECT_GE(replays, 2u);
+      // Four explicit I/O binding barriers, plus the framework's replay completion barrier.
+      EXPECT_GE(syncs.size(), 5u);
+      for (const auto& sync : syncs) {
+        EXPECT_TRUE(std::any_of(waits.begin(), waits.end(), [&](const nlohmann::json& wait) {
+          return wait["ts"].get<int64_t>() >= sync["ts"].get<int64_t>() &&
+                 wait["ts"].get<int64_t>() + wait["dur"].get<int64_t>() <=
+                     sync["ts"].get<int64_t>() + sync["dur"].get<int64_t>();
+        })) << "Sync must wait for queue completion";
+      }
+      EXPECT_GE(dispatches.size(), 2u) << "Capture and replay must submit separate command buffers";
+      for (const auto& [id, count] : dispatches) {
+        EXPECT_EQ(submits[id], 1u);
+        EXPECT_GT(count, 0u);
+      }
+    }
   }
+}
+}  // namespace
+
+TEST(PluginEpGraphCapture, WebGpuGraphCaptureAndReplay) {
+  RunWebGpuGraphCaptureAndReplay(false);
+}
+
+TEST(PluginEpGraphCapture, WebGpuGraphCaptureAndReplayProfiling) {
+  RunWebGpuGraphCaptureAndReplay(true);
 }
 #endif  // defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS)
 

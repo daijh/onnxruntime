@@ -858,6 +858,13 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
 
 #endif  // !defined(ORT_USE_EP_API_ADAPTERS)
 
+Status WebGpuExecutionProvider::Sync() const {
+  ScopedCpuProfilingEvent profile{context_, "WebGPU.Sync"};
+  std::lock_guard<std::recursive_mutex> lock{Recording().mutex};
+  if (!context_.HasDevice()) return Status::OK();
+  return context_.FlushAndWaitChecked(BufferManager(), Recording());
+}
+
 std::unique_ptr<onnxruntime::IDataTransfer> WebGpuExecutionProvider::GetDataTransfer() const {
   return std::make_unique<webgpu::DataTransfer>(BufferManager(), Recording(), context_id_);
 }
@@ -953,6 +960,7 @@ std::unique_ptr<profiling::EpProfiler> WebGpuExecutionProvider::GetProfiler() {
 }
 
 Status WebGpuExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_options) {
+  ScopedCpuProfilingEvent profile{context_, "WebGPU.OnRunStart"};
   std::lock_guard<std::recursive_mutex> lock{recording_->mutex};
 #if defined(ORT_USE_EP_API_ADAPTERS)
   const bool serialized = webgpu::ep::UseSerializedExecutionMode();
@@ -1020,6 +1028,7 @@ Status WebGpuExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_op
 }
 
 Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxruntime::RunOptions& run_options) {
+  ScopedCpuProfilingEvent profile{context_, "WebGPU.OnRunEnd"};
   std::lock_guard<std::recursive_mutex> lock{recording_->mutex};
   auto end_run = gsl::finally([&] {
     graph_buffer_mgr_active_ = false;
@@ -1095,6 +1104,8 @@ bool WebGpuExecutionProvider::IsGraphCaptured(int graph_annotation_id) const {
 }
 
 Status WebGpuExecutionProvider::ReplayGraph(int graph_annotation_id, bool /*sync*/) {
+  ScopedCpuProfilingEvent profile{context_, "WebGPU.ReplayGraph"};
+  if (profile.Enabled()) profile.AddArg("graph_id", std::to_string(graph_annotation_id));
   std::lock_guard<std::recursive_mutex> lock{recording_->mutex};
 #if defined(ORT_USE_EP_API_ADAPTERS)
   const bool serialized_replay = webgpu::ep::UseSerializedExecutionMode() && !IsRunActive();

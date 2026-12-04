@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #include "core/providers/webgpu/buffer_manager.h"
+
+#include "core/providers/webgpu/webgpu_profiler.h"
 #include "core/providers/webgpu/webgpu_context.h"
 
 namespace onnxruntime {
@@ -500,6 +502,8 @@ BufferManager::BufferManager(WebGpuContext& context, BufferCacheMode storage_buf
 }
 
 void BufferManager::Upload(CommandRecordingState& recording, void* src, WGPUBuffer dst, size_t size) const {
+  ScopedCpuProfilingEvent profile{context_, "WebGPU.CopyTo"};
+  if (profile.Enabled()) profile.AddArg("bytes", std::to_string(size));
   // If the buffer is mapped, we can directly write to it.
   void* mapped_data = wgpuBufferGetMappedRange(dst, 0, WGPU_WHOLE_MAP_SIZE);  // ensure the buffer is mapped
   if (mapped_data) {
@@ -569,6 +573,13 @@ void BufferManager::UploadBatch(CommandRecordingState& recording, gsl::span<cons
       continue;
     }
     if (bytes != 0) {
+      ScopedCpuProfilingEvent profile{context_, "WebGPU.CopyTo"};
+      if (profile.Enabled()) {
+        size_t logical_bytes = 0;
+        for (size_t i = begin; i < end; ++i) logical_bytes += uploads[i].size;
+        profile.AddArg("bytes", std::to_string(logical_bytes));
+        profile.AddArg("tensors", std::to_string(end - begin));
+      }
       wgpu::BufferDescriptor desc{};
       desc.size = bytes;
       desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::MapWrite;
@@ -696,6 +707,8 @@ void BufferManager::Release(WGPUBuffer buffer, const CommandRecordingState* reco
 }
 
 void BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src, void* dst, size_t size) const {
+  ScopedCpuProfilingEvent profile{context_, "WebGPU.CopyFrom"};
+  if (profile.Enabled()) profile.AddArg("bytes", std::to_string(size));
   // Encode pending deferred dispatches before recording the readback; the flush below submits both
   // in order.
   ORT_THROW_IF_ERROR(context_.EncodeDeferredDispatches(recording));

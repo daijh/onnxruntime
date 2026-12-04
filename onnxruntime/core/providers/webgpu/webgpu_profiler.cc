@@ -9,6 +9,17 @@
 namespace onnxruntime {
 namespace webgpu {
 
+ScopedCpuProfilingEvent::ScopedCpuProfilingEvent(WebGpuContext& context, std::string_view name)
+    : context_{context}, name_{name} {
+  if (context_.CpuProfilingEnabled()) {
+    start_ = std::chrono::high_resolution_clock::now();
+  }
+}
+
+ScopedCpuProfilingEvent::~ScopedCpuProfilingEvent() {
+  if (start_) context_.RecordCpuProfilingEvent(name_, *start_, std::move(args_));
+}
+
 WebGpuProfiler::WebGpuProfiler(WebGpuContext& context) : context_{context} {}
 
 Status WebGpuProfiler::StartProfiling(TimePoint profiling_start_time) {
@@ -18,10 +29,12 @@ Status WebGpuProfiler::StartProfiling(TimePoint profiling_start_time) {
   // profiling_start_time for both session-level and run-level profiling; for run-level
   // profiling the WebGpuProfiler is a temporary that OnRunStart cannot reach directly.
   context_.SetProfilingStartTime(profiling_start_time);
+  context_.StartCpuProfiling();
   return Status::OK();
 }
 
 void WebGpuProfiler::EndProfiling(TimePoint tp, onnxruntime::profiling::Events& events) {
+  context_.EndCpuProfiling(events);
   if (is_session_level_) {
     // Session-level profiling: drain profiler's own GPU events.
     events.insert(events.end(),

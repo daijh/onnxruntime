@@ -149,6 +149,7 @@ struct CommandRecordingState {
 
   std::recursive_mutex mutex;
   wgpu::CommandEncoder command_encoder;
+  uint64_t profiling_command_buffer_id = 0;
   wgpu::ComputePassEncoder compute_pass_encoder;
   uint32_t num_pending_dispatches = 0;
   // Concurrent allocator frees inspect only this flag, never the encoders or deferred dispatches.
@@ -410,6 +411,18 @@ class WebGpuContext final {
   void CollectProfilingData();
   void EndProfiling(TimePoint, profiling::Events& events);
 
+  void StartCpuProfiling();
+  void EndCpuProfiling(profiling::Events& events);
+  bool CpuProfilingEnabled() const { return cpu_profiling_enabled_.load(std::memory_order_relaxed); }
+  uint64_t CommandBufferProfilingId(CommandRecordingState& recording) {
+    if (recording.profiling_command_buffer_id == 0) {
+      recording.profiling_command_buffer_id = next_profiling_command_buffer_id_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return recording.profiling_command_buffer_id;
+  }
+  void RecordCpuProfilingEvent(std::string_view name, TimePoint start,
+                               InlinedHashMap<std::string, std::string> args);
+
   //
   // Push error scope.
   //
@@ -562,6 +575,10 @@ class WebGpuContext final {
   // as an offset to GPU timestamps in CollectProfilingData. -1 until the first submit.
   int64_t profiling_first_submit_cpu_offset_us_ = -1;
   bool is_profiling_ = false;
+  std::atomic<bool> cpu_profiling_enabled_{false};
+  inline static std::atomic<uint64_t> next_profiling_command_buffer_id_{1};
+  std::mutex cpu_profiling_mutex_;
+  profiling::Events cpu_events_;
   // Shared GPU profiling events for run-level profiling.
   profiling::Events events_;
   bool preserve_device_;

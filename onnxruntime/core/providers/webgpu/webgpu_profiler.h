@@ -3,12 +3,32 @@
 
 #pragma once
 
+#include <optional>
+#include <string_view>
+
 #include "core/common/profiler_common.h"
 
 namespace onnxruntime {
 
 namespace webgpu {
 class WebGpuContext;
+
+class ScopedCpuProfilingEvent {
+ public:
+  ScopedCpuProfilingEvent(WebGpuContext& context, std::string_view name);
+  ~ScopedCpuProfilingEvent();
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(ScopedCpuProfilingEvent);
+  bool Enabled() const { return start_.has_value(); }
+  void AddArg(std::string_view name, std::string value) {
+    if (Enabled()) args_.emplace(name, std::move(value));
+  }
+
+ private:
+  WebGpuContext& context_;
+  std::string_view name_;
+  std::optional<TimePoint> start_;
+  InlinedHashMap<std::string, std::string> args_;
+};
 
 class WebGpuProfiler final : public onnxruntime::profiling::EpProfiler {
  public:

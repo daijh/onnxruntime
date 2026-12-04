@@ -29,6 +29,21 @@ allocators, transfers, streams, and run notifications cross the plugin ABI. GPU 
 uses Dawn and the shared WebGPU implementation in the parent folder. Deploy the Dawn and
 DXC runtime dependencies produced by the selected build alongside the plugin.
 
+### Host synchronization
+
+On ORT 1.25 and later, the plugin exposes `OrtEp::Sync` through the shared WebGPU
+implementation. `IoBinding::SynchronizeInputs()` and `SynchronizeOutputs()` flush the
+Session's pending commands and wait for the device queue's previously submitted work
+to complete. This also covers streamless Env uploads on the same queue. Queue failures,
+device loss, and scoped validation errors are returned to the caller.
+The wait is visible as `WebGPU.Sync` when profiling is active.
+
+For separate CPU timing boundaries, synchronize inputs immediately after `Env::CopyTensors`
+and synchronize outputs immediately after `Session::Run`, before taking each end timestamp.
+These explicit barriers add synchronization overhead. GPU-to-CPU `CopyTensors` already
+waits for readback completion. ORT 1.24 does not have the plugin Sync callback, so these
+I/O binding synchronization calls cannot provide the same guarantee there.
+
 ### Profiling
 
 The plugin supports session profiling (`EnableProfiling`) and run profiling
@@ -43,6 +58,32 @@ and `OnRunEnd`. The first internal profiler remains owned by the EP adapter for 
 profiling; subsequent run profilers own their own instances. GPU timestamps require the
 device's timestamp-query feature. Profiling on overlapping Sessions sharing a device
 is unsupported because the context's query state is shared.
+
+Profiles also include CPU API events `WebGPU.CopyTo`, `WebGPU.CopyFrom`,
+`WebGPU.Dispatch`, `WebGPU.CommandBuffer.Finish`, and `WebGPU.Submit`.
+Transfers report logical byte counts; batched uploads additionally report the tensor count.
+CopyFrom includes the readback wait and host copy. CopyTo measures the upload API operation;
+it does not imply that the GPU has finished consuming the data.
+Dispatch, command-buffer finish, and queue-submit events share a `command_buffer_id`.
+Submit records the command-buffer and dispatch counts. These events have `timing=cpu`
+and the actual CPU process/thread IDs, and remain available without GPU timestamp queries.
+CPU dispatch and submit durations measure API overhead, not GPU execution time; the existing
+GPU events provide shader timing separately. CPU events are collected over the complete
+profiling interval, including output readbacks and session initialization transfers.
+
+`WebGPU.OnRunStart` and `WebGPU.OnRunEnd` mark the EP run callbacks.
+`WebGPU.ReplayGraph` marks captured graph replays, which can bypass those callbacks.
+`WebGPU.Flush` measures encoding pending commands and submitting them.
+Profiling overhead is exposed as `WebGPU.Profiling.ResolveQueries` (encode timestamp readback),
+`WebGPU.Profiling.Collect` (collect all batches), `WebGPU.Profiling.MapQueries`
+(map and wait for one batch), and `WebGPU.Profiling.ProcessQueries` (convert timestamps,
+format event metadata, and release the query buffer). `WebGPU.Wait` and
+`WebGPU.PopErrorScope` expose other completion/error handling waits.
+These nested spans explain host work before an application reads back GPU-bound outputs.
+Ordinary CPU outputs can be copied before OnRunEnd instead. Do not sum parent
+and child durations, as they overlap. GPU timestamps are aligned using the first CPU
+submission offset, rather than a calibrated GPU/CPU clock pair; an apparent cross-clock
+gap is not an exact measurement of GPU idle time.
 
 ### Design considerations
 
